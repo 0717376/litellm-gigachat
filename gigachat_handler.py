@@ -1,0 +1,758 @@
+"""
+GigaChat Custom Provider for LiteLLM
+
+Based on gpt2giga transformation logic.
+Allows using GigaChat models directly through LiteLLM without a separate proxy.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import time
+import uuid
+import logging
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Tuple, Union
+
+import httpx
+from gigachat import GigaChat
+from gigachat.models import Chat, ChatCompletion, ChatCompletionChunk, Function, FunctionCall, FunctionParameters, Messages, MessagesRole
+
+from litellm import CustomLLM
+from litellm.types.utils import GenericStreamingChunk, ModelResponse, Usage, Choices, Message
+from litellm.llms.custom_llm import CustomLLMError
+
+logger = logging.getLogger(__name__)
+
+
+class AttachmentProcessor:
+    """Handles image/file uploads to GigaChat with caching."""
+
+    def __init__(self, giga_client: GigaChat):
+        self.giga = giga_client
+        self.cache: Dict[str, str] = {}
+
+    def _prepare_file_data(
+        self, image_url: str, filename: Optional[str] = None
+    ) -> Optional[Tuple[str, Optional[Tuple[str, bytes, str]]]]:
+        """
+        Prepare file data for upload. Returns (url_hash, file_data) or (url_hash, None) if cached.
+        file_data is (filename, content_bytes, content_type) or None if already cached.
+        """
+        url_hash = hashlib.sha256(image_url.encode()).hexdigest()
+
+        # Check cache
+        if url_hash in self.cache:
+            logger.debug(f"Image found in cache: {url_hash[:16]}...")
+            return url_hash, None
+
+        # Check for base64 data URL
+        base64_match = re.search(r"data:(.+);base64,(.+)", image_url)
+
+        if base64_match:
+            content_type = base64_match.group(1)
+            image_data = base64_match.group(2)
+            content_bytes = base64.b64decode(image_data)
+            logger.info("Decoded base64 image")
+        else:
+            return url_hash, ("url", image_url, None)  # Signal to download
+
+        ext = content_type.split("/")[-1].split(";")[0] or "jpg"
+        final_filename = filename or f"{uuid.uuid4()}.{ext}"
+
+        return url_hash, (final_filename, content_bytes, content_type)
+
+    async def upload_file(
+        self, image_url: str, filename: Optional[str] = None
+    ) -> Optional[str]:
+        """Upload file to GigaChat and return file_id (async)."""
+        try:
+            url_hash, file_data = self._prepare_file_data(image_url, filename)
+
+            # Return cached
+            if file_data is None:
+                return self.cache[url_hash]
+
+            # Download if needed
+            if file_data[0] == "url":
+                logger.info(f"Downloading image from URL: {file_data[1][:80]}...")
+                async with httpx.AsyncClient() as client:
+                    response = await client.get(file_data[1], timeout=30)
+                    response.raise_for_status()
+                content_type = response.headers.get("content-type", "image/jpeg")
+                content_bytes = response.content
+                ext = content_type.split("/")[-1].split(";")[0] or "jpg"
+                final_filename = filename or f"{uuid.uuid4()}.{ext}"
+            else:
+                final_filename, content_bytes, content_type = file_data
+
+            logger.info(f"Uploading file to GigaChat: {final_filename}")
+            file = await self.giga.aupload_file((final_filename, content_bytes))
+
+            self.cache[url_hash] = file.id_
+            logger.info(f"File uploaded successfully, file_id: {file.id_}")
+            return file.id_
+
+        except Exception as e:
+            logger.error(f"Error processing file: {e}")
+            return None
+
+    def upload_file_sync(
+        self, image_url: str, filename: Optional[str] = None
+    ) -> Optional[str]:
+        """Upload file to GigaChat and return file_id (sync)."""
+        try:
+            url_hash, file_data = self._prepare_file_data(image_url, filename)
+
+            # Return cached
+            if file_data is None:
+                return self.cache[url_hash]
+
+            # Download if needed
+            if file_data[0] == "url":
+                response = httpx.get(file_data[1], timeout=30)
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "image/jpeg")
+                content_bytes = response.content
+                ext = content_type.split("/")[-1].split(";")[0] or "jpg"
+                final_filename = filename or f"{uuid.uuid4()}.{ext}"
+            else:
+                final_filename, content_bytes, content_type = file_data
+
+            file = self.giga.upload_file((final_filename, content_bytes))
+
+            self.cache[url_hash] = file.id_
+            return file.id_
+
+        except Exception as e:
+            logger.error(f"Error processing file: {e}")
+            return None
+
+
+class GigaChatHandler(CustomLLM):
+    """
+    Custom LLM handler for GigaChat API.
+
+    Transforms OpenAI-format requests to GigaChat format and back.
+    Handles OAuth automatically via gigachat library.
+    """
+
+    # Configuration
+    MAX_IMAGES_PER_MESSAGE = 2
+    MAX_TOTAL_IMAGES = 10
+
+    def __init__(self):
+        super().__init__()
+        self._clients: Dict[str, GigaChat] = {}
+        self._attachment_processors: Dict[str, AttachmentProcessor] = {}
+
+    def _get_client(
+        self,
+        api_key: Optional[str] = None,
+        api_base: Optional[str] = None,
+        **kwargs
+    ) -> GigaChat:
+        """Get or create a GigaChat client with caching."""
+        credentials = None
+        scope = os.environ.get("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
+        access_token = None
+        user = None
+        password = None
+
+        if api_key:
+            if api_key.startswith("giga-cred-"):
+                parts = api_key.replace("giga-cred-", "", 1).split(":")
+                credentials = parts[0]
+                scope = parts[1] if len(parts) > 1 else scope
+            elif api_key.startswith("giga-auth-"):
+                access_token = api_key.replace("giga-auth-", "", 1)
+            elif api_key.startswith("giga-user-"):
+                parts = api_key.replace("giga-user-", "", 1).split(":")
+                user = parts[0]
+                password = parts[1] if len(parts) > 1 else None
+            else:
+                credentials = api_key
+
+        cache_key = f"{credentials}:{scope}:{access_token}:{user}:{api_base}"
+
+        if cache_key not in self._clients:
+            verify_ssl = os.environ.get("GIGACHAT_VERIFY_SSL_CERTS", "False").lower() in ("true", "1", "yes")
+            client_kwargs = {
+                "verify_ssl_certs": verify_ssl,
+                "timeout": kwargs.get("timeout", 600),
+            }
+
+            if credentials:
+                client_kwargs["credentials"] = credentials
+                client_kwargs["scope"] = scope
+            elif access_token:
+                client_kwargs["access_token"] = access_token
+            elif user and password:
+                client_kwargs["user"] = user
+                client_kwargs["password"] = password
+
+            if api_base:
+                client_kwargs["base_url"] = api_base
+
+            self._clients[cache_key] = GigaChat(**client_kwargs)
+
+        return self._clients[cache_key]
+
+    def _get_attachment_processor(self, giga_client: GigaChat) -> AttachmentProcessor:
+        """Get or create an AttachmentProcessor for the client."""
+        client_id = id(giga_client)
+        if client_id not in self._attachment_processors:
+            self._attachment_processors[client_id] = AttachmentProcessor(giga_client)
+        return self._attachment_processors[client_id]
+
+    # ==================== REQUEST TRANSFORMATION ====================
+
+    def _transform_single_message(self, message: Dict, index: int) -> Dict:
+        """Transform a single message from OpenAI to GigaChat format (no I/O)."""
+        msg = message.copy()
+
+        # Remove unsupported fields
+        msg.pop("name", None)
+
+        # Transform roles
+        role = msg.get("role", "user")
+        if role == "developer":
+            msg["role"] = "system"
+        elif role == "system" and index > 0:
+            msg["role"] = "user"
+        elif role == "tool":
+            msg["role"] = "function"
+            content = msg.get("content", "")
+            if not isinstance(content, str):
+                msg["content"] = json.dumps(content, ensure_ascii=False)
+
+        # Handle None content
+        if msg.get("content") is None:
+            msg["content"] = ""
+
+        # Transform tool_calls to function_call
+        if "tool_calls" in msg and msg["tool_calls"]:
+            tool_call = msg["tool_calls"][0]
+            func = tool_call.get("function", {})
+            args = func.get("arguments", "{}")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            msg["function_call"] = {
+                "name": func.get("name", ""),
+                "arguments": args,
+            }
+            msg.pop("tool_calls", None)
+
+        return msg
+
+    def _transform_messages_sync(
+        self,
+        messages: List[Dict],
+        attachment_processor: Optional[AttachmentProcessor] = None,
+    ) -> List[Dict]:
+        """Transform OpenAI messages to GigaChat format (sync)."""
+        transformed = []
+        total_attachments = 0
+
+        for i, msg in enumerate(messages):
+            message = self._transform_single_message(msg, i)
+
+            # Handle list content (multimodal)
+            if isinstance(message.get("content"), list):
+                texts, attachments = self._process_content_parts(
+                    message["content"], attachment_processor, is_async=False
+                )
+                message["content"] = "\n".join(texts)
+                if attachments:
+                    message["attachments"] = attachments
+                    total_attachments += len(attachments)
+
+            transformed.append(message)
+
+        if total_attachments > self.MAX_TOTAL_IMAGES:
+            self._limit_attachments(transformed)
+
+        return self._collapse_user_messages(transformed)
+
+    async def _transform_messages_async(
+        self,
+        messages: List[Dict],
+        attachment_processor: Optional[AttachmentProcessor] = None,
+    ) -> List[Dict]:
+        """Transform OpenAI messages to GigaChat format (async)."""
+        transformed = []
+        total_attachments = 0
+
+        for i, msg in enumerate(messages):
+            message = self._transform_single_message(msg, i)
+
+            # Handle list content (multimodal)
+            if isinstance(message.get("content"), list):
+                texts, attachments = await self._process_content_parts_async(
+                    message["content"], attachment_processor
+                )
+                message["content"] = "\n".join(texts)
+                if attachments:
+                    message["attachments"] = attachments
+                    total_attachments += len(attachments)
+
+            transformed.append(message)
+
+        if total_attachments > self.MAX_TOTAL_IMAGES:
+            self._limit_attachments(transformed)
+
+        return self._collapse_user_messages(transformed)
+
+    def _process_content_parts(
+        self,
+        content_parts: List[Dict],
+        attachment_processor: Optional[AttachmentProcessor],
+        is_async: bool = False,
+    ) -> Tuple[List[str], List[str]]:
+        """Process multimodal content parts (sync)."""
+        texts = []
+        attachments = []
+
+        for part in content_parts:
+            part_type = part.get("type")
+
+            if part_type == "text":
+                texts.append(part.get("text", ""))
+
+            elif part_type == "image_url" and attachment_processor:
+                if len(attachments) >= self.MAX_IMAGES_PER_MESSAGE:
+                    logger.warning("Max images per message reached, skipping")
+                    continue
+                image_url = part.get("image_url", {})
+                url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                if url:
+                    file_id = attachment_processor.upload_file_sync(url)
+                    if file_id:
+                        attachments.append(file_id)
+
+            elif part_type == "file" and attachment_processor:
+                file_data = part.get("file", {})
+                filename = file_data.get("filename")
+                data = file_data.get("file_data")
+                if data:
+                    file_id = attachment_processor.upload_file_sync(data, filename)
+                    if file_id:
+                        attachments.append(file_id)
+
+        return texts, attachments
+
+    async def _process_content_parts_async(
+        self,
+        content_parts: List[Dict],
+        attachment_processor: Optional[AttachmentProcessor],
+    ) -> Tuple[List[str], List[str]]:
+        """Process multimodal content parts (async)."""
+        texts = []
+        attachments = []
+
+        for part in content_parts:
+            part_type = part.get("type")
+
+            if part_type == "text":
+                texts.append(part.get("text", ""))
+
+            elif part_type == "image_url" and attachment_processor:
+                if len(attachments) >= self.MAX_IMAGES_PER_MESSAGE:
+                    logger.warning("Max images per message reached, skipping")
+                    continue
+                image_url = part.get("image_url", {})
+                url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                if url:
+                    file_id = await attachment_processor.upload_file(url)
+                    if file_id:
+                        attachments.append(file_id)
+
+            elif part_type == "file" and attachment_processor:
+                file_data = part.get("file", {})
+                filename = file_data.get("filename")
+                data = file_data.get("file_data")
+                if data:
+                    file_id = await attachment_processor.upload_file(data, filename)
+                    if file_id:
+                        attachments.append(file_id)
+
+        return texts, attachments
+
+    def _limit_attachments(self, messages: List[Dict]):
+        """Limit total attachments to MAX_TOTAL_IMAGES (keep most recent)."""
+        current_count = 0
+        for message in reversed(messages):
+            msg_attachments = message.get("attachments", [])
+            if current_count + len(msg_attachments) > self.MAX_TOTAL_IMAGES:
+                allowed = self.MAX_TOTAL_IMAGES - current_count
+                message["attachments"] = msg_attachments[-allowed:] if allowed > 0 else []
+                logger.warning(f"Limited attachments in message to {allowed}")
+            current_count += len(message.get("attachments", []))
+
+    def _collapse_user_messages(self, messages: List[Dict]) -> List[Dict]:
+        """Collapse consecutive user messages into one."""
+        collapsed = []
+        prev_user_msg = None
+        content_parts = []
+
+        for msg in messages:
+            if msg.get("role") == "user" and prev_user_msg is not None:
+                content_parts.append(msg.get("content", ""))
+            else:
+                if content_parts and prev_user_msg:
+                    prev_user_msg["content"] = "\n".join(
+                        [prev_user_msg.get("content", "")] + content_parts
+                    )
+                    content_parts = []
+                collapsed.append(msg)
+                prev_user_msg = msg if msg.get("role") == "user" else None
+
+        if content_parts and prev_user_msg:
+            prev_user_msg["content"] = "\n".join(
+                [prev_user_msg.get("content", "")] + content_parts
+            )
+
+        return collapsed
+
+    def _transform_tools_to_functions(self, tools: Optional[List[Dict]]) -> Optional[List[Function]]:
+        """Convert OpenAI tools format to GigaChat functions format."""
+        if not tools:
+            return None
+
+        functions = []
+        for tool in tools:
+            if tool.get("type") == "function":
+                func = tool.get("function", tool)
+            else:
+                func = tool
+
+            giga_func = Function(
+                name=func.get("name", ""),
+                description=func.get("description", ""),
+                parameters=FunctionParameters(**func.get("parameters", {})),
+            )
+            functions.append(giga_func)
+
+        return functions
+
+    def _transform_params(self, optional_params: Dict) -> Dict:
+        """Transform optional parameters to GigaChat format."""
+        params = optional_params.copy()
+
+        # Handle temperature
+        temperature = params.pop("temperature", 0)
+        if temperature == 0:
+            params["top_p"] = 0
+        elif temperature > 0:
+            params["temperature"] = temperature
+
+        # Handle max_tokens variations
+        max_tokens = params.pop("max_completion_tokens", None) or params.pop("max_output_tokens", None)
+        if max_tokens:
+            params["max_tokens"] = max_tokens
+
+        # Handle response_format (structured output)
+        response_format = params.pop("response_format", None)
+        if response_format:
+            params["response_format"] = {
+                "type": response_format.get("type"),
+                **response_format.get("json_schema", {}),
+            }
+
+        # Remove unsupported params
+        unsupported = ["logprobs", "top_logprobs", "n", "presence_penalty",
+                      "frequency_penalty", "logit_bias", "user", "seed",
+                      "parallel_tool_calls", "service_tier"]
+        for key in unsupported:
+            params.pop(key, None)
+
+        return params
+
+    # ==================== RESPONSE TRANSFORMATION ====================
+
+    def _transform_response(
+        self,
+        giga_response: ChatCompletion,
+        model: str,
+        response_id: str,
+    ) -> ModelResponse:
+        """Transform GigaChat response to OpenAI format."""
+        giga_dict = giga_response.dict()
+
+        choices = []
+        for choice in giga_dict.get("choices", []):
+            message = choice.get("message", {})
+            finish_reason = choice.get("finish_reason", "stop")
+
+            # Transform function_call to tool_calls
+            if finish_reason == "function_call" and message.get("function_call"):
+                finish_reason = "tool_calls"
+                func_call = message["function_call"]
+                args = func_call.get("arguments", {})
+                if isinstance(args, dict):
+                    args = json.dumps(args, ensure_ascii=False)
+
+                message["tool_calls"] = [{
+                    "id": f"call_{uuid.uuid4().hex[:24]}",
+                    "type": "function",
+                    "function": {
+                        "name": func_call.get("name", ""),
+                        "arguments": args,
+                    }
+                }]
+                message.pop("function_call", None)
+
+            message["refusal"] = None
+
+            choices.append(
+                Choices(
+                    index=0,
+                    message=Message(**message),
+                    finish_reason=finish_reason,
+                    logprobs=None,
+                )
+            )
+
+        usage_data = giga_dict.get("usage", {})
+        usage = Usage(
+            prompt_tokens=usage_data.get("prompt_tokens", 0),
+            completion_tokens=usage_data.get("completion_tokens", 0),
+            total_tokens=usage_data.get("total_tokens", 0),
+        )
+
+        return ModelResponse(
+            id=f"chatcmpl-{response_id}",
+            object="chat.completion",
+            created=int(time.time()),
+            model=model,
+            choices=choices,
+            usage=usage,
+            system_fingerprint=f"fp_{response_id}",
+        )
+
+    def _transform_stream_chunk(
+        self,
+        chunk: ChatCompletionChunk,
+        model: str,
+        response_id: str,
+    ) -> GenericStreamingChunk:
+        """Transform GigaChat streaming chunk to LiteLLM format."""
+        chunk_dict = chunk.dict()
+
+        choice = chunk_dict.get("choices", [{}])[0]
+        delta = choice.get("delta", {})
+        finish_reason = choice.get("finish_reason")
+
+        # Handle function_call in stream
+        tool_use = None
+        if finish_reason == "function_call" and delta.get("function_call"):
+            finish_reason = "tool_calls"
+            func_call = delta["function_call"]
+            args = func_call.get("arguments", {})
+            if isinstance(args, dict):
+                args = json.dumps(args, ensure_ascii=False)
+            tool_use = {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": func_call.get("name", ""),
+                    "arguments": args,
+                }
+            }
+
+        return GenericStreamingChunk(
+            text=delta.get("content", ""),
+            tool_use=tool_use,
+            is_finished=finish_reason is not None,
+            finish_reason=finish_reason,
+            usage=None,
+            index=0,
+        )
+
+    # ==================== COMPLETION METHODS ====================
+
+    def _build_chat_request(
+        self,
+        model: str,
+        giga_messages: List[Dict],
+        giga_params: Dict,
+        optional_params: Dict,
+    ) -> Chat:
+        """Build GigaChat Chat request object."""
+        tools = optional_params.get("tools") or optional_params.get("functions")
+        functions = self._transform_tools_to_functions(tools)
+
+        return Chat(
+            messages=[Messages(**m) for m in giga_messages],
+            model=model,
+            functions=functions,
+            **giga_params,
+        )
+
+    def completion(
+        self,
+        model: str,
+        messages: list,
+        api_base: str,
+        custom_prompt_dict: dict,
+        model_response: ModelResponse,
+        print_verbose: Callable,
+        encoding,
+        api_key: Optional[str],
+        logging_obj,
+        optional_params: dict,
+        acompletion=None,
+        litellm_params=None,
+        logger_fn=None,
+        headers={},
+        timeout: Optional[Union[float, httpx.Timeout]] = None,
+        client=None,
+    ) -> ModelResponse:
+        """Synchronous completion."""
+        response_id = uuid.uuid4().hex[:12]
+
+        giga_client = self._get_client(api_key=api_key, api_base=api_base, timeout=timeout or 600)
+        attachment_processor = self._get_attachment_processor(giga_client)
+
+        giga_messages = self._transform_messages_sync(messages, attachment_processor)
+        giga_params = self._transform_params(optional_params)
+        chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
+
+        print_verbose(f"GigaChat request: {chat}")
+        response = giga_client.chat(chat)
+        print_verbose(f"GigaChat response: {response}")
+
+        return self._transform_response(response, model, response_id)
+
+    async def acompletion(
+        self,
+        model: str,
+        messages: list,
+        api_base: str,
+        custom_prompt_dict: dict,
+        model_response: ModelResponse,
+        print_verbose: Callable,
+        encoding,
+        api_key: Optional[str],
+        logging_obj,
+        optional_params: dict,
+        acompletion=None,
+        litellm_params=None,
+        logger_fn=None,
+        headers={},
+        timeout: Optional[Union[float, httpx.Timeout]] = None,
+        client=None,
+    ) -> ModelResponse:
+        """Async completion."""
+        response_id = uuid.uuid4().hex[:12]
+
+        giga_client = self._get_client(api_key=api_key, api_base=api_base, timeout=timeout or 600)
+        attachment_processor = self._get_attachment_processor(giga_client)
+
+        giga_messages = await self._transform_messages_async(messages, attachment_processor)
+        giga_params = self._transform_params(optional_params)
+        chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
+
+        print_verbose(f"GigaChat async request: {chat}")
+        response = await giga_client.achat(chat)
+        print_verbose(f"GigaChat async response: {response}")
+
+        return self._transform_response(response, model, response_id)
+
+    def streaming(
+        self,
+        model: str,
+        messages: list,
+        api_base: str,
+        custom_prompt_dict: dict,
+        model_response: ModelResponse,
+        print_verbose: Callable,
+        encoding,
+        api_key: Optional[str],
+        logging_obj,
+        optional_params: dict,
+        acompletion=None,
+        litellm_params=None,
+        logger_fn=None,
+        headers={},
+        timeout: Optional[Union[float, httpx.Timeout]] = None,
+        client=None,
+    ) -> Iterator[GenericStreamingChunk]:
+        """Synchronous streaming."""
+        response_id = uuid.uuid4().hex[:12]
+
+        giga_client = self._get_client(api_key=api_key, api_base=api_base, timeout=timeout or 600)
+        attachment_processor = self._get_attachment_processor(giga_client)
+
+        giga_messages = self._transform_messages_sync(messages, attachment_processor)
+        giga_params = self._transform_params(optional_params)
+        chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
+
+        print_verbose(f"GigaChat streaming request: {chat}")
+
+        for chunk in giga_client.stream(chat):
+            yield self._transform_stream_chunk(chunk, model, response_id)
+
+    async def astreaming(
+        self,
+        model: str,
+        messages: list,
+        api_base: str,
+        custom_prompt_dict: dict,
+        model_response: ModelResponse,
+        print_verbose: Callable,
+        encoding,
+        api_key: Optional[str],
+        logging_obj,
+        optional_params: dict,
+        acompletion=None,
+        litellm_params=None,
+        logger_fn=None,
+        headers={},
+        timeout: Optional[Union[float, httpx.Timeout]] = None,
+        client=None,
+    ) -> AsyncIterator[GenericStreamingChunk]:
+        """Async streaming."""
+        response_id = uuid.uuid4().hex[:12]
+
+        giga_client = self._get_client(api_key=api_key, api_base=api_base, timeout=timeout or 600)
+        attachment_processor = self._get_attachment_processor(giga_client)
+
+        giga_messages = await self._transform_messages_async(messages, attachment_processor)
+        giga_params = self._transform_params(optional_params)
+        chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
+
+        print_verbose(f"GigaChat async streaming request: {chat}")
+
+        async for chunk in giga_client.astream(chat):
+            yield self._transform_stream_chunk(chunk, model, response_id)
+
+    # ==================== MODEL LISTING ====================
+
+    def get_models(
+        self,
+        api_key: Optional[str] = None,
+        api_base: Optional[str] = None,
+    ) -> List[str]:
+        """Get list of available GigaChat models from API."""
+        giga_client = self._get_client(api_key=api_key, api_base=api_base)
+        models = giga_client.get_models()
+        return [f"gigachat/{m.id_}" for m in models.data]
+
+    async def aget_models(
+        self,
+        api_key: Optional[str] = None,
+        api_base: Optional[str] = None,
+    ) -> List[str]:
+        """Async version of get_models."""
+        giga_client = self._get_client(api_key=api_key, api_base=api_base)
+        models = await giga_client.aget_models()
+        return [f"gigachat/{m.id_}" for m in models.data]
+
+
+# Instance for LiteLLM to use
+gigachat_handler = GigaChatHandler()

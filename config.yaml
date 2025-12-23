@@ -1,0 +1,47 @@
+# LiteLLM Proxy Configuration with GigaChat
+
+model_list:
+  # GigaChat models
+  - model_name: "GigaChat"
+    litellm_params:
+      model: "gigachat/GigaChat"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+
+  - model_name: "GigaChat-Pro"
+    litellm_params:
+      model: "gigachat/GigaChat-Pro"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+
+  - model_name: "GigaChat-Max"
+    litellm_params:
+      model: "gigachat/GigaChat-Max"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+
+  - model_name: "GigaChat-2"
+    litellm_params:
+      model: "gigachat/GigaChat-2"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+
+  - model_name: "GigaChat-2-Pro"
+    litellm_params:
+      model: "gigachat/GigaChat-2-Pro"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+
+  - model_name: "GigaChat-2-Max"
+    litellm_params:
+      model: "gigachat/GigaChat-2-Max"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+
+litellm_settings:
+  # Custom GigaChat provider
+  custom_provider_map:
+    - provider: "gigachat"
+      custom_handler: "gigachat_handler.gigachat_handler"
+
+  drop_params: true
+  num_retries: 3
+  request_timeout: 600
+  telemetry: false
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
