@@ -4,19 +4,13 @@ Tests for GigaChat LiteLLM Handler
 Run with: pytest tests/ -v
 """
 
-import json
 import pytest
-from unittest.mock import Mock, patch, AsyncMock, MagicMock
-from typing import Dict, List
+from unittest.mock import Mock, patch, AsyncMock
 
-import sys
 import os
 
-# Add parent directory to path for imports
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 from gigachat_handler import GigaChatHandler, AttachmentProcessor
-
+from gigachat.models import Embeddings
 
 class TestTransformMessages:
     """Tests for message transformation (OpenAI -> GigaChat format)"""
@@ -93,6 +87,48 @@ class TestTransformMessages:
         result = handler._transform_messages_sync(messages, None)
 
         assert "name" not in result[0]
+
+
+class TestTransformEmbeddings:
+
+    @pytest.fixture
+    def handler(self):
+        return GigaChatHandler()
+
+    def test_transform_embedding(self, handler: GigaChatHandler):
+        """Basic embedding should pass through"""
+        giga_response = Embeddings.validate({
+            "data": [
+                {
+                    "embedding": [0.12345, 0.23453],
+                    "usage": {
+                        "prompt_tokens": 4,
+                    },
+                    "index": 0,
+                    "object": "list",
+                }, {
+                    "embedding": [0.74832, 0.33531],
+                    "usage": {
+                        "prompt_tokens": 7,
+                    },
+                    "index": 1,
+                    "object": "list",
+                }
+            ],
+            "model": "Embeddings",
+            "object": "list",
+        })
+        result = handler._transform_embedding(giga_response)
+
+        # check result data
+        assert result.model == "Embeddings"
+        assert result.object == "list"
+        assert result.data[0]["embedding"] == [0.12345, 0.23453]
+        assert len(result.data) == 2
+
+        # check usage
+        assert result.usage is not None
+        assert result.usage.prompt_tokens == result.usage.total_tokens == 11
 
 
 class TestCollapseUserMessages:

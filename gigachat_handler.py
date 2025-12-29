@@ -17,11 +17,10 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional,
 
 import httpx
 from gigachat import GigaChat
-from gigachat.models import Chat, ChatCompletion, ChatCompletionChunk, Function, FunctionCall, FunctionParameters, Messages, MessagesRole
+from gigachat.models import Chat, ChatCompletion, ChatCompletionChunk, Embeddings, Function, FunctionParameters, Messages
 
-from litellm import CustomLLM
+from litellm import CustomLLM, EmbeddingResponse
 from litellm.types.utils import GenericStreamingChunk, ModelResponse, Usage, Choices, Message
-from litellm.llms.custom_llm import CustomLLMError
 
 logger = logging.getLogger(__name__)
 
@@ -573,6 +572,16 @@ class GigaChatHandler(CustomLLM):
             index=0,
         )
 
+    def _transform_embedding(self, giga_response: Embeddings) -> EmbeddingResponse:
+        """Transform GigaChat embeddings to LiteLLM format."""
+        result = giga_response.dict(by_alias=True)
+        used_tokens = sum(emb.usage.prompt_tokens for emb in giga_response.data)
+        result["usage"] = {
+            "prompt_tokens": used_tokens,
+            "total_tokens": used_tokens
+        }
+        return EmbeddingResponse.model_validate(result)
+
     # ==================== COMPLETION METHODS ====================
 
     def _build_chat_request(
@@ -730,6 +739,54 @@ class GigaChatHandler(CustomLLM):
 
         async for chunk in giga_client.astream(chat):
             yield self._transform_stream_chunk(chunk, model, response_id)
+
+    # ==================== EMBEDDING METHODS ====================
+
+    def embedding(
+        self,
+        model: str,
+        input: list,
+        model_response: EmbeddingResponse,
+        print_verbose: Callable,
+        logging_obj: Any,
+        optional_params: dict,
+        api_key: Optional[str] = None,
+        api_base: Optional[str] = None,
+        timeout: Optional[Union[float, httpx.Timeout]] = None,
+        litellm_params=None,
+    ) -> EmbeddingResponse:
+        """Synchronous embedding."""
+        giga_client = self._get_client(api_key=api_key, api_base=api_base, timeout=timeout or 600)
+
+        print_verbose(f"GigaChat embedding request: {input}")
+
+        result = giga_client.embeddings(input, model)
+        print_verbose(f'Generate embedding: {result}')
+
+        return self._transform_embedding(result)
+
+    async def aembedding(
+        self,
+        model: str,
+        input: list,
+        model_response: EmbeddingResponse,
+        print_verbose: Callable,
+        logging_obj: Any,
+        optional_params: dict,
+        api_key: Optional[str] = None,
+        api_base: Optional[str] = None,
+        timeout: Optional[Union[float, httpx.Timeout]] = None,
+        litellm_params=None,
+    ) -> EmbeddingResponse:
+        """Async embedding."""
+        giga_client = self._get_client(api_key=api_key, api_base=api_base, timeout=timeout or 600)
+
+        print_verbose(f"GigaChat embedding request: {input}")
+
+        result = await giga_client.aembeddings(input, model)
+        print_verbose(f'Generate embedding: {result}')
+
+        return self._transform_embedding(result)
 
     # ==================== MODEL LISTING ====================
 

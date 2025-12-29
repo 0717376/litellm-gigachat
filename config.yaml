@@ -32,6 +32,20 @@ model_list:
       model: "gigachat/GigaChat-2-Max"
       api_key: os.environ/GIGACHAT_CREDENTIALS
 
+  - model_name: "Embeddings"
+    litellm_params:
+      model: "gigachat/Embeddings"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+    model_info:
+      mode: embedding
+
+  - model_name: "EmbeddingsGigaR"
+    litellm_params:
+      model: "gigachat/EmbeddingsGigaR"
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+    model_info:
+      mode: embedding
+
 litellm_settings:
   # Custom GigaChat provider
   custom_provider_map:
