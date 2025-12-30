@@ -1,70 +1,70 @@
-# GigaChat Provider для LiteLLM
+# GigaChat Provider for LiteLLM
 
-Кастомный провайдер GigaChat для LiteLLM Proxy. Позволяет использовать модели GigaChat через единый OpenAI-совместимый API с управлением ключами, биллингом и rate limits.
+Custom GigaChat provider for LiteLLM Proxy. Use GigaChat models through a unified OpenAI-compatible API.
 
-## Возможности
+[Русская версия](README.ru.md)
 
-- **Полная трансформация форматов**: OpenAI ↔ GigaChat
-- **Function Calling / Tools**: `tools` → `functions` и обратно
-- **Structured Output**: поддержка `response_format` с JSON Schema
-- **Streaming**: синхронный и асинхронный
-- **Изображения**: base64 и URL, автозагрузка в GigaChat
-- **OAuth**: автоматическое управление токенами
-- **Docker**: готовый к production деплой
+## Features
 
-## Быстрый старт (Docker)
+- **Full format transformation**: OpenAI <-> GigaChat
+- **Function Calling / Tools**: `tools` -> `functions` and back
+- **Structured Output**: `response_format` with JSON Schema support
+- **Streaming**: sync and async
+- **Images**: base64 and URL, auto-upload to GigaChat
+- **Embeddings**: text embeddings support
+- **OAuth**: automatic token management
+
+## Quick Start (Docker)
 
 ```bash
-# 1. Скопировать .env
+# 1. Copy .env
 cp .env.example .env
 
-# 2. Отредактировать .env - указать GIGACHAT_CREDENTIALS
+# 2. Edit .env - set GIGACHAT_CREDENTIALS
 nano .env
 
-# 3. Запустить
+# 3. Run
 docker compose up -d
 
-# 4. Проверить
+# 4. Test
 curl http://localhost:8000/health
 ```
 
-Готово! API доступен на `http://localhost:8000`
+API available at `http://localhost:8000`
 
-## Локальный запуск (без Docker)
+## Local Setup (without Docker)
 
 ```bash
-# Установить зависимости
+# Install dependencies
 uv sync
 
-# Задать креды
+# Set credentials
 export GIGACHAT_CREDENTIALS="your-credentials-here"
 export LITELLM_MASTER_KEY="sk-1234"
 
-# Запустить
+# Run
 uv run litellm --config config.yaml --port 8000
 ```
 
-## Конфигурация
+## Configuration
 
-### Переменные окружения (.env)
+### Environment Variables (.env)
 
 ```bash
-# ОБЯЗАТЕЛЬНО: креды GigaChat
+# REQUIRED: GigaChat credentials
+# Get from: https://developers.sber.ru/studio/
 GIGACHAT_CREDENTIALS=your-credentials-here
 
-# Scope API
-# GIGACHAT_API_PERS - для физлиц
-# GIGACHAT_API_B2B - для юрлиц
+# API Scope
+# GIGACHAT_API_PERS - personal (default)
+# GIGACHAT_API_B2B - business
 GIGACHAT_SCOPE=GIGACHAT_API_PERS
 
-# Master key для API
+# Master key for API
 LITELLM_MASTER_KEY=sk-1234
-
-# Порт
-LITELLM_PORT=8000
 ```
 
-## Использование
+## Usage
 
 ### Python SDK
 
@@ -73,20 +73,20 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:8000",
-    api_key="sk-1234"  # master_key из конфига
+    api_key="sk-1234"
 )
 
-# Простой запрос
+# Simple request
 response = client.chat.completions.create(
     model="gigachat-max",
-    messages=[{"role": "user", "content": "Привет!"}]
+    messages=[{"role": "user", "content": "Hello!"}]
 )
 print(response.choices[0].message.content)
 
 # Streaming
 for chunk in client.chat.completions.create(
     model="gigachat-max",
-    messages=[{"role": "user", "content": "Расскажи анекдот"}],
+    messages=[{"role": "user", "content": "Tell me a joke"}],
     stream=True
 ):
     print(chunk.choices[0].delta.content or "", end="")
@@ -109,7 +109,7 @@ tools = [{
 
 response = client.chat.completions.create(
     model="gigachat-max",
-    messages=[{"role": "user", "content": "Какая погода в Москве?"}],
+    messages=[{"role": "user", "content": "What's the weather in Moscow?"}],
     tools=tools,
 )
 
@@ -144,23 +144,13 @@ curl http://localhost:8000/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gigachat-max",
-    "messages": [{"role": "user", "content": "Привет!"}]
+    "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
 
-## Доступные модели
+## Transformations
 
-```bash
-# Получить список моделей
-curl http://localhost:8000/models \
-  -H "Authorization: Bearer sk-1234"
-```
-
-Модели настраиваются в `config.yaml`.
-
-## Трансформации
-
-### Запросы (OpenAI → GigaChat)
+### Requests (OpenAI -> GigaChat)
 
 | OpenAI | GigaChat |
 |--------|----------|
@@ -170,24 +160,25 @@ curl http://localhost:8000/models \
 | `role: developer` | `role: system` |
 | `max_completion_tokens` | `max_tokens` |
 | `temperature: 0` | `top_p: 0` |
+| `response_format: json_schema` | virtual function call |
 
-### Ответы (GigaChat → OpenAI)
+### Responses (GigaChat -> OpenAI)
 
 | GigaChat | OpenAI |
 |----------|--------|
 | `function_call` | `tool_calls` |
 | `finish_reason: function_call` | `finish_reason: tool_calls` |
 
-## Работа с изображениями
+## Images
 
 ```python
-# Base64 изображение
+# Base64 image
 response = client.chat.completions.create(
     model="gigachat-max",
     messages=[{
         "role": "user",
         "content": [
-            {"type": "text", "text": "Что на картинке?"},
+            {"type": "text", "text": "What's in this image?"},
             {
                 "type": "image_url",
                 "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ..."}
@@ -196,13 +187,13 @@ response = client.chat.completions.create(
     }]
 )
 
-# URL изображения
+# URL image
 response = client.chat.completions.create(
     model="gigachat-max",
     messages=[{
         "role": "user",
         "content": [
-            {"type": "text", "text": "Опиши это изображение"},
+            {"type": "text", "text": "Describe this image"},
             {
                 "type": "image_url",
                 "image_url": {"url": "https://example.com/image.jpg"}
@@ -212,41 +203,20 @@ response = client.chat.completions.create(
 )
 ```
 
-**Лимиты GigaChat:**
-- Максимум 2 изображения на сообщение
-- Максимум 10 изображений на весь диалог
-- Изображения автоматически загружаются в GigaChat и кешируются
+**GigaChat limits:**
+- Max 2 images per message
+- Max 10 images per conversation
+- Images are automatically uploaded and cached
 
-## Ограничения
+## Limitations
 
-1. **Параллельные tool calls**: GigaChat поддерживает только один вызов функции за раз
-2. **Embeddings**: Не реализовано (можно добавить)
+1. **Parallel tool calls**: GigaChat supports only one function call at a time
+2. **Structured output**: Emulated via function calling (GigaChat doesn't support `json_schema` natively)
 
-## Структура файлов
+## GigaChat API Documentation
 
-```
-litellm_gigachat/
-├── Dockerfile            # Docker образ
-├── docker-compose.yml    # Docker Compose конфигурация
-├── .env.example          # Пример переменных окружения
-├── config.yaml           # Конфиг LiteLLM Proxy
-├── gigachat_handler.py   # Кастомный провайдер
-└── README.md             # Документация
-```
+https://developers.sber.ru/docs/ru/gigachat/api/overview
 
-## Добавление в существующий конфиг LiteLLM
+## License
 
-Если у вас уже есть конфиг LiteLLM, добавьте:
-
-```yaml
-model_list:
-  - model_name: gigachat-max
-    litellm_params:
-      model: gigachat/GigaChat-Max
-      api_key: os.environ/GIGACHAT_CREDENTIALS
-
-litellm_settings:
-  custom_provider_map:
-    - provider: "gigachat"
-      custom_handler: "path/to/gigachat_handler.gigachat_handler"
-```
+MIT
