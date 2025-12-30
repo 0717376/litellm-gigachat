@@ -248,16 +248,17 @@ class TestTransformParams:
     def test_temperature_zero_becomes_top_p_zero(self, handler):
         """temperature=0 should become top_p=0"""
         params = {"temperature": 0}
-        result = handler._transform_params(params)
+        result, is_structured = handler._transform_params(params, "test123")
 
         assert "top_p" in result
         assert result["top_p"] == 0
         assert "temperature" not in result
+        assert is_structured is False
 
     def test_temperature_positive_stays(self, handler):
         """Positive temperature should stay as temperature"""
         params = {"temperature": 0.7}
-        result = handler._transform_params(params)
+        result, _ = handler._transform_params(params, "test123")
 
         assert "temperature" in result
         assert result["temperature"] == 0.7
@@ -265,7 +266,7 @@ class TestTransformParams:
     def test_max_completion_tokens_to_max_tokens(self, handler):
         """max_completion_tokens should become max_tokens"""
         params = {"max_completion_tokens": 100}
-        result = handler._transform_params(params)
+        result, _ = handler._transform_params(params, "test123")
 
         assert "max_tokens" in result
         assert result["max_tokens"] == 100
@@ -280,7 +281,7 @@ class TestTransformParams:
             "frequency_penalty": 0.5,
             "user": "test_user",
         }
-        result = handler._transform_params(params)
+        result, _ = handler._transform_params(params, "test123")
 
         assert "logprobs" not in result
         assert "n" not in result
@@ -288,21 +289,46 @@ class TestTransformParams:
         assert "frequency_penalty" not in result
         assert "user" not in result
 
-    def test_response_format_transformation(self, handler):
-        """response_format should be transformed correctly"""
+    def test_response_format_json_schema_creates_function(self, handler):
+        """response_format with json_schema should create virtual function"""
         params = {
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "answer",
-                    "schema": {"type": "object"}
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "result": {"type": "string"}
+                        }
+                    }
                 }
             }
         }
-        result = handler._transform_params(params)
+        result, is_structured = handler._transform_params(params, "test123")
 
+        # Should create structured output function
+        assert is_structured is True
+        assert "_structured_output_function" in result
+        assert result["_structured_output_function"].name == "answer"
+        # Should set function_call to force calling
+        assert "function_call" in result
+        assert result["function_call"]["name"] == "answer"
+        # Should track the request
+        assert "test123" in handler._structured_output_requests
+
+    def test_response_format_json_object_passes_through(self, handler):
+        """response_format with json_object should pass through"""
+        params = {
+            "response_format": {
+                "type": "json_object"
+            }
+        }
+        result, is_structured = handler._transform_params(params, "test123")
+
+        assert is_structured is False
         assert "response_format" in result
-        assert result["response_format"]["type"] == "json_schema"
+        assert result["response_format"]["type"] == "json_object"
 
 
 class TestTransformResponse:
@@ -364,6 +390,43 @@ class TestTransformResponse:
         assert result.choices[0].message.tool_calls is not None
         assert len(result.choices[0].message.tool_calls) == 1
         assert result.choices[0].message.tool_calls[0]["function"]["name"] == "get_weather"
+
+    def test_structured_output_response(self, handler):
+        """Structured output response should convert function_call to content"""
+        # Mark this as a structured output request
+        handler._structured_output_requests["test123"] = "answer"
+
+        giga_response = Mock()
+        giga_response.dict.return_value = {
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "function_call": {
+                        "name": "answer",
+                        "arguments": {"result": "The answer is 42", "confidence": 0.95}
+                    }
+                },
+                "finish_reason": "function_call"
+            }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15
+            }
+        }
+
+        result = handler._transform_response(giga_response, "GigaChat-Max", "test123")
+
+        # Should be stop, not tool_calls
+        assert result.choices[0].finish_reason == "stop"
+        # Should have content with JSON, not tool_calls
+        assert result.choices[0].message.tool_calls is None
+        content = result.choices[0].message.content
+        assert "The answer is 42" in content
+        assert "0.95" in content
+        # Should cleanup tracking
+        assert "test123" not in handler._structured_output_requests
 
 
 class TestGetClient:

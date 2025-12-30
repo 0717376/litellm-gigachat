@@ -145,6 +145,8 @@ class GigaChatHandler(CustomLLM):
         super().__init__()
         self._clients: Dict[str, GigaChat] = {}
         self._attachment_processors: Dict[str, AttachmentProcessor] = {}
+        # Track structured output requests by response_id
+        self._structured_output_requests: Dict[str, str] = {}  # response_id -> schema_name
 
     def _get_client(
         self,
@@ -438,9 +440,14 @@ class GigaChatHandler(CustomLLM):
 
         return functions
 
-    def _transform_params(self, optional_params: Dict) -> Dict:
-        """Transform optional parameters to GigaChat format."""
+    def _transform_params(self, optional_params: Dict, response_id: str) -> Tuple[Dict, bool]:
+        """Transform optional parameters to GigaChat format.
+
+        Returns:
+            Tuple of (transformed_params, is_structured_output)
+        """
         params = optional_params.copy()
+        is_structured_output = False
 
         # Handle temperature
         temperature = params.pop("temperature", 0)
@@ -454,13 +461,40 @@ class GigaChatHandler(CustomLLM):
         if max_tokens:
             params["max_tokens"] = max_tokens
 
-        # Handle response_format (structured output)
+        # Handle response_format (structured output via function calling)
         response_format = params.pop("response_format", None)
         if response_format:
-            params["response_format"] = {
-                "type": response_format.get("type"),
-                **response_format.get("json_schema", {}),
-            }
+            if response_format.get("type") == "json_schema":
+                # Convert json_schema to virtual function call
+                json_schema = response_format.get("json_schema", {})
+                schema_name = json_schema.get("name", "structured_output")
+                schema = json_schema.get("schema", {})
+
+                # Create virtual function from schema
+                function_def = Function(
+                    name=schema_name,
+                    description=f"Output response in structured format: {schema_name}",
+                    parameters=FunctionParameters(**schema) if schema else FunctionParameters(type="object", properties={}),
+                )
+
+                # Add to existing functions or create new list
+                if "functions" not in params:
+                    params["_structured_output_function"] = function_def
+                else:
+                    params["functions"].append(function_def)
+
+                # Force GigaChat to call this function
+                params["function_call"] = {"name": schema_name}
+
+                # Track this request as structured output
+                is_structured_output = True
+                self._structured_output_requests[response_id] = schema_name
+            else:
+                # For json_object type, pass through
+                params["response_format"] = {
+                    "type": response_format.get("type"),
+                    **response_format.get("json_schema", {}),
+                }
 
         # Remove unsupported params
         unsupported = ["logprobs", "top_logprobs", "n", "presence_penalty",
@@ -469,7 +503,7 @@ class GigaChatHandler(CustomLLM):
         for key in unsupported:
             params.pop(key, None)
 
-        return params
+        return params, is_structured_output
 
     # ==================== RESPONSE TRANSFORMATION ====================
 
@@ -482,28 +516,45 @@ class GigaChatHandler(CustomLLM):
         """Transform GigaChat response to OpenAI format."""
         giga_dict = giga_response.dict()
 
+        # Check if this was a structured output request
+        is_structured_output = response_id in self._structured_output_requests
+
         choices = []
         for choice in giga_dict.get("choices", []):
             message = choice.get("message", {})
             finish_reason = choice.get("finish_reason", "stop")
 
-            # Transform function_call to tool_calls
+            # Transform function_call to tool_calls or content (for structured output)
             if finish_reason == "function_call" and message.get("function_call"):
-                finish_reason = "tool_calls"
                 func_call = message["function_call"]
                 args = func_call.get("arguments", {})
-                if isinstance(args, dict):
-                    args = json.dumps(args, ensure_ascii=False)
 
-                message["tool_calls"] = [{
-                    "id": f"call_{uuid.uuid4().hex[:24]}",
-                    "type": "function",
-                    "function": {
-                        "name": func_call.get("name", ""),
-                        "arguments": args,
-                    }
-                }]
-                message.pop("function_call", None)
+                if is_structured_output:
+                    # For structured output: convert function arguments to content
+                    if isinstance(args, dict):
+                        content = json.dumps(args, ensure_ascii=False)
+                    else:
+                        content = str(args)
+
+                    message["content"] = content
+                    message.pop("function_call", None)
+                    message.pop("functions_state_id", None)  # Remove GigaChat-specific field
+                    finish_reason = "stop"
+                else:
+                    # Regular function call: convert to tool_calls format
+                    if isinstance(args, dict):
+                        args = json.dumps(args, ensure_ascii=False)
+
+                    message["tool_calls"] = [{
+                        "id": f"call_{uuid.uuid4().hex[:24]}",
+                        "type": "function",
+                        "function": {
+                            "name": func_call.get("name", ""),
+                            "arguments": args,
+                        }
+                    }]
+                    message.pop("function_call", None)
+                    finish_reason = "tool_calls"
 
             message["refusal"] = None
 
@@ -522,6 +573,10 @@ class GigaChatHandler(CustomLLM):
             completion_tokens=usage_data.get("completion_tokens", 0),
             total_tokens=usage_data.get("total_tokens", 0),
         )
+
+        # Cleanup tracking
+        if is_structured_output:
+            del self._structured_output_requests[response_id]
 
         return ModelResponse(
             id=f"chatcmpl-{response_id}",
@@ -542,29 +597,47 @@ class GigaChatHandler(CustomLLM):
         """Transform GigaChat streaming chunk to LiteLLM format."""
         chunk_dict = chunk.dict()
 
+        # Check if this was a structured output request
+        is_structured_output = response_id in self._structured_output_requests
+
         choice = chunk_dict.get("choices", [{}])[0]
         delta = choice.get("delta", {})
         finish_reason = choice.get("finish_reason")
 
-        # Handle function_call in stream
+        text = delta.get("content", "")
         tool_use = None
+
+        # Handle function_call in stream
         if finish_reason == "function_call" and delta.get("function_call"):
-            finish_reason = "tool_calls"
             func_call = delta["function_call"]
             args = func_call.get("arguments", {})
-            if isinstance(args, dict):
-                args = json.dumps(args, ensure_ascii=False)
-            tool_use = {
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {
-                    "name": func_call.get("name", ""),
-                    "arguments": args,
+
+            if is_structured_output:
+                # For structured output: convert function arguments to text content
+                if isinstance(args, dict):
+                    text = json.dumps(args, ensure_ascii=False)
+                else:
+                    text = str(args)
+                finish_reason = "stop"
+                # Cleanup tracking on final chunk
+                if response_id in self._structured_output_requests:
+                    del self._structured_output_requests[response_id]
+            else:
+                # Regular function call: convert to tool_calls format
+                finish_reason = "tool_calls"
+                if isinstance(args, dict):
+                    args = json.dumps(args, ensure_ascii=False)
+                tool_use = {
+                    "id": f"call_{uuid.uuid4().hex[:24]}",
+                    "type": "function",
+                    "function": {
+                        "name": func_call.get("name", ""),
+                        "arguments": args,
+                    }
                 }
-            }
 
         return GenericStreamingChunk(
-            text=delta.get("content", ""),
+            text=text,
             tool_use=tool_use,
             is_finished=finish_reason is not None,
             finish_reason=finish_reason,
@@ -594,6 +667,13 @@ class GigaChatHandler(CustomLLM):
         """Build GigaChat Chat request object."""
         tools = optional_params.get("tools") or optional_params.get("functions")
         functions = self._transform_tools_to_functions(tools)
+
+        # Handle structured output function
+        structured_output_function = giga_params.pop("_structured_output_function", None)
+        if structured_output_function:
+            if functions is None:
+                functions = []
+            functions.append(structured_output_function)
 
         return Chat(
             messages=[Messages(**m) for m in giga_messages],
@@ -628,7 +708,7 @@ class GigaChatHandler(CustomLLM):
         attachment_processor = self._get_attachment_processor(giga_client)
 
         giga_messages = self._transform_messages_sync(messages, attachment_processor)
-        giga_params = self._transform_params(optional_params)
+        giga_params, _ = self._transform_params(optional_params, response_id)
         chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
 
         print_verbose(f"GigaChat request: {chat}")
@@ -663,7 +743,7 @@ class GigaChatHandler(CustomLLM):
         attachment_processor = self._get_attachment_processor(giga_client)
 
         giga_messages = await self._transform_messages_async(messages, attachment_processor)
-        giga_params = self._transform_params(optional_params)
+        giga_params, _ = self._transform_params(optional_params, response_id)
         chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
 
         print_verbose(f"GigaChat async request: {chat}")
@@ -698,7 +778,7 @@ class GigaChatHandler(CustomLLM):
         attachment_processor = self._get_attachment_processor(giga_client)
 
         giga_messages = self._transform_messages_sync(messages, attachment_processor)
-        giga_params = self._transform_params(optional_params)
+        giga_params, _ = self._transform_params(optional_params, response_id)
         chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
 
         print_verbose(f"GigaChat streaming request: {chat}")
@@ -732,7 +812,7 @@ class GigaChatHandler(CustomLLM):
         attachment_processor = self._get_attachment_processor(giga_client)
 
         giga_messages = await self._transform_messages_async(messages, attachment_processor)
-        giga_params = self._transform_params(optional_params)
+        giga_params, _ = self._transform_params(optional_params, response_id)
         chat = self._build_chat_request(model, giga_messages, giga_params, optional_params)
 
         print_verbose(f"GigaChat async streaming request: {chat}")
